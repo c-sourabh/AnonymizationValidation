@@ -21,7 +21,9 @@ Dependencies (all already installed on this machine):
 
 import csv
 import io
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -40,17 +42,28 @@ from validate_anonymization import (
     MATRIX_CATEGORIES,
 )
 
-# ==========================================================================
-#  >>>  PUT YOUR DATABASE CREDENTIALS HERE  <<<
-#  Fill these four values in once and you're done. The API uses them for
-#  every request, so you don't have to pass credentials through Swagger.
-# ==========================================================================
-DB_SERVER   = "obi-poc-server.database.windows.net"   # bare hostname; get_connection adds tcp: and ,1433
-DB_DATABASE = "obi-sql-db"                            # e.g. obidb
-DB_USER     = "obi_admin"                           # SQL login username
-DB_PASSWORD = "Centific@2026"                        # SQL login password
-DB_DRIVER   = "ODBC Driver 18 for SQL Server"     # leave as-is unless told otherwise
-# ==========================================================================
+def load_env_file(path: Path = Path(__file__).with_name(".env")) -> None:
+    """Load KEY=VALUE pairs from a local .env file without adding a dependency."""
+    if not path.exists():
+        return
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+load_env_file()
+
+DB_SERVER = os.environ.get("DB_SERVER", "")
+DB_DATABASE = os.environ.get("DB_DATABASE", "")
+DB_USER = os.environ.get("DB_USER", "")
+DB_PASSWORD = os.environ.get("DB_PASSWORD", "")
+DB_DRIVER = os.environ.get("DB_DRIVER", "ODBC Driver 18 for SQL Server")
 
 
 app = FastAPI(
@@ -105,7 +118,7 @@ def health():
 
 @app.get("/db-check", tags=["meta"])
 def db_check():
-    """Verify the credentials in the config block can open a connection."""
+    """Verify the configured database credentials can open a connection."""
     try:
         conn = get_connection(DB_SERVER, DB_DATABASE, DB_USER, DB_PASSWORD, DB_DRIVER)
         conn.close()
