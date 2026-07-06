@@ -150,6 +150,59 @@ def build_check_query(orig_schema, orig_table, anon_schema, anon_table,
     return query
 
 
+def build_group_query(orig_schema, orig_table, anon_schema, anon_table,
+                      key_col, check_col):
+    """
+    Aggregate to distinct (original_value, anonymized_value) pairs with a count.
+    This transfers only the distinct combinations (thousands) instead of every
+    matched row (millions), so it scales to very large tables. The mapping
+    lookup is resolved in Python from a preloaded dict, not joined here.
+    """
+    o = qualified(orig_schema, orig_table)
+    a = qualified(anon_schema, anon_table)
+    k = safe_ident(key_col)
+    c = safe_ident(check_col)
+    return f"""
+        SELECT o.{c} AS original_value, a.{c} AS anonymized_value, COUNT(*) AS cnt
+        FROM {o} o
+        INNER JOIN {a} a ON o.{k} = a.{k}
+        GROUP BY o.{c}, a.{c}
+    """
+
+
+def build_row_query(orig_schema, orig_table, anon_schema, anon_table,
+                    key_col, check_col):
+    """Per-row keys/values for one column (no mapping join — resolved in Python)."""
+    o = qualified(orig_schema, orig_table)
+    a = qualified(anon_schema, anon_table)
+    k = safe_ident(key_col)
+    c = safe_ident(check_col)
+    return f"""
+        SELECT o.{k} AS key_value, o.{c} AS original_value, a.{c} AS anonymized_value
+        FROM {o} o
+        INNER JOIN {a} a ON o.{k} = a.{k}
+    """
+
+
+def load_mapping(cursor, mapping_table_full, normalize=False) -> dict:
+    """
+    Load mapping_xref into a dict: key -> set(anonymizedvalue), where key is the
+    raw originalvalue (exact mode) or its normalized form (normalize=True).
+    """
+    cursor.execute(f"SELECT originalvalue, anonymizedvalue FROM {mapping_table_full}")
+    mapping = {}
+    while True:
+        batch = cursor.fetchmany(5000)
+        if not batch:
+            break
+        for originalvalue, anonymizedvalue in batch:
+            key = normalize_key(originalvalue) if normalize else originalvalue
+            if key is None:
+                continue
+            mapping.setdefault(key, set()).add(anonymizedvalue)
+    return mapping
+
+
 # --------------------------------------------------------------------------
 # Correctness matrix
 #
@@ -313,121 +366,390 @@ def is_empty_anonymized(anonymized_value) -> bool:
     return anonymized_value is None or str(anonymized_value).strip() == ""
 
 
-def _resolve_expected(original_value, raw_expected, normalized_mapping):
-    """
-    Pick the expected anonymized value for a row. In normalized mode, look the
-    normalized original up in the preloaded mapping (returns a set); otherwise
-    use the raw value from the SQL join.
-    """
-    if normalized_mapping is not None:
-        return normalized_mapping.get(normalize_key(original_value))
-    return raw_expected
+_FETCH_BATCH = 5000
+
+
+def _lookup_expected(original_value, mapping, normalize):
+    """Resolve the expected anonymized value(s) for a row from the mapping dict."""
+    key = normalize_key(original_value) if normalize else original_value
+    if key is None:
+        return None
+    return mapping.get(key)
 
 
 def fetch_rows(cursor, orig_schema, orig_table, anon_schema, anon_table,
-               key_col, check_col, mapping_table_full,
-               categories=None, only_empty_anonymized=False, max_rows=1000,
-               normalized_mapping=None) -> dict:
+               key_col, check_col, mapping, normalize=False,
+               categories=None, only_empty_anonymized=False, max_rows=1000) -> dict:
     """
     List individual rows for a column, optionally filtered by matrix category
     and/or restricted to rows whose anonymized value is empty (null/blank).
-    If normalized_mapping is provided, matching is done on normalized keys.
+    Streams results in batches (scales to very large tables). `mapping` is a
+    preloaded dict; `normalize=True` matches on normalized keys.
 
-    Returns {"matched": <total joined rows>, "returned": <n kept>,
+    Returns {"matched": <total joined rows scanned>, "returned": <n kept>,
              "truncated": bool, "rows": [...]}.
     """
-    query = build_check_query(orig_schema, orig_table, anon_schema, anon_table,
-                              key_col, check_col, mapping_table_full)
+    query = build_row_query(orig_schema, orig_table, anon_schema, anon_table,
+                            key_col, check_col)
     cursor.execute(query)
 
     wanted = set(categories) if categories else None
     matched = 0
     kept = []
-    for key_value, original_value, anonymized_value, raw_expected, _status in cursor.fetchall():
-        matched += 1
-        expected = _resolve_expected(original_value, raw_expected, normalized_mapping)
-        category = categorize_row(original_value, anonymized_value, expected)
+    while True:
+        batch = cursor.fetchmany(_FETCH_BATCH)
+        if not batch:
+            break
+        for key_value, original_value, anonymized_value in batch:
+            matched += 1
+            expected = _lookup_expected(original_value, mapping, normalize)
+            category = categorize_row(original_value, anonymized_value, expected)
 
-        if wanted is not None and category not in wanted:
-            continue
-        if only_empty_anonymized and not is_empty_anonymized(anonymized_value):
-            continue
+            if wanted is not None and category not in wanted:
+                continue
+            if only_empty_anonymized and not is_empty_anonymized(anonymized_value):
+                continue
 
-        if len(kept) < max_rows:
-            kept.append({
-                "column": check_col,
-                "key": key_value,
-                "original_value": original_value,
-                "anonymized_value": anonymized_value,
-                "expected_value": _expected_display(expected),
-                "category": category,
-            })
+            if len(kept) < max_rows:
+                kept.append({
+                    "column": check_col,
+                    "key": key_value,
+                    "original_value": original_value,
+                    "anonymized_value": anonymized_value,
+                    "expected_value": _expected_display(expected),
+                    "category": category,
+                })
     return {
         "matched": matched,
         "returned": len(kept),
-        "truncated": len(kept) >= max_rows,
+        "truncated": matched > len(kept),
         "rows": kept,
     }
 
 
 def classify_column(cursor, orig_schema, orig_table, anon_schema, anon_table,
-                    key_col, check_col, mapping_table_full,
-                    max_sample_rows_kept=50, normalized_mapping=None) -> MatrixResult:
+                    key_col, check_col, mapping, normalize=False,
+                    max_sample_rows_kept=50) -> MatrixResult:
     """
-    Run one column through the 6-way correctness matrix.
-    If normalized_mapping is provided, matching is done on normalized keys.
+    Run one column through the 6-way correctness matrix using SQL-side
+    aggregation (distinct value pairs + counts), so it scales to millions of
+    rows. `mapping` is a preloaded dict; `normalize=True` matches on normalized
+    keys.
     """
-    query = build_check_query(orig_schema, orig_table, anon_schema, anon_table,
-                              key_col, check_col, mapping_table_full)
+    query = build_group_query(orig_schema, orig_table, anon_schema, anon_table,
+                              key_col, check_col)
     cursor.execute(query)
 
     result = MatrixResult(column=check_col)
-    for key_value, original_value, anonymized_value, raw_expected, _status in cursor.fetchall():
-        result.total_rows += 1
-        expected = _resolve_expected(original_value, raw_expected, normalized_mapping)
-        category = categorize_row(original_value, anonymized_value, expected)
-        setattr(result, category, getattr(result, category) + 1)
+    while True:
+        batch = cursor.fetchmany(_FETCH_BATCH)
+        if not batch:
+            break
+        for original_value, anonymized_value, cnt in batch:
+            expected = _lookup_expected(original_value, mapping, normalize)
+            category = categorize_row(original_value, anonymized_value, expected)
+            result.total_rows += cnt
+            setattr(result, category, getattr(result, category) + cnt)
 
-        # keep a small sample of the "interesting" (non-clean) rows for inspection
-        if category in ("mapped_wrong", "leak_unchanged") and len(result.sample_rows) < max_sample_rows_kept:
-            result.sample_rows.append({
-                "column": check_col,
-                "key": key_value,
-                "original_value": original_value,
-                "anonymized_value": anonymized_value,
-                "expected_value": _expected_display(expected),
-                "category": category,
-            })
+            # keep a sample of distinct problem pairs for inspection
+            if category in ("mapped_wrong", "leak_unchanged") and len(result.sample_rows) < max_sample_rows_kept:
+                result.sample_rows.append({
+                    "column": check_col,
+                    "key": None,
+                    "count": cnt,
+                    "original_value": original_value,
+                    "anonymized_value": anonymized_value,
+                    "expected_value": _expected_display(expected),
+                    "category": category,
+                })
     return result
 
 
 def validate_column(cursor, orig_schema, orig_table, anon_schema, anon_table,
                      key_col, check_col, mapping_table_full,
                      max_failing_rows_kept=1000) -> ColumnResult:
-    query = build_check_query(orig_schema, orig_table, anon_schema, anon_table,
-                               key_col, check_col, mapping_table_full)
+    """
+    Flat pass/fail validation using SQL-side aggregation (scales to large
+    tables). Exact-match only (no normalization).
+    """
+    mapping = load_mapping(cursor, mapping_table_full, normalize=False)
+    query = build_group_query(orig_schema, orig_table, anon_schema, anon_table,
+                              key_col, check_col)
     cursor.execute(query)
 
     result = ColumnResult(column=check_col)
-    for key_value, original_value, anonymized_value, expected_value, status in cursor.fetchall():
-        result.total_rows += 1
-        if status == "PASS":
-            result.passed += 1
-        else:
-            if status == "FAIL_NO_MAPPING":
-                result.fail_no_mapping += 1
+    while True:
+        batch = cursor.fetchmany(_FETCH_BATCH)
+        if not batch:
+            break
+        for original_value, anonymized_value, cnt in batch:
+            result.total_rows += cnt
+            both_null = original_value is None and anonymized_value is None
+            expected = mapping.get(original_value) if original_value is not None else None
+
+            if both_null:
+                result.passed += cnt
+                continue
+
+            if expected is not None:
+                if anonymized_value in expected:
+                    result.passed += cnt
+                    continue
+                status = "FAIL_MISMATCH"
+                result.fail_mismatch += cnt
+            elif (original_value is None) != (anonymized_value is None):
+                status = "FAIL_MISMATCH"
+                result.fail_mismatch += cnt
             else:
-                result.fail_mismatch += 1
+                status = "FAIL_NO_MAPPING"
+                result.fail_no_mapping += cnt
+
             if len(result.failing_rows) < max_failing_rows_kept:
                 result.failing_rows.append({
                     "column": check_col,
-                    "key": key_value,
+                    "key": None,
+                    "count": cnt,
                     "original_value": original_value,
                     "anonymized_value": anonymized_value,
-                    "expected_value": expected_value,
+                    "expected_value": _expected_display(expected),
                     "status": status,
                 })
     return result
+
+
+# --------------------------------------------------------------------------
+# Key-free frequency validation
+#
+# For a GLOBAL, DETERMINISTIC mapping (value X always -> value Y), row-by-row
+# matching is unnecessary. If "CHEN KHANG OOI" appears 383 times in the
+# original, its mapped value must appear 383 times in the anonymized table and
+# the original must appear 0 times. This reconciles a whole column by value
+# frequencies — no join key needed, immune to fan-out, and scales to millions
+# of rows (works on distinct values + counts).
+# --------------------------------------------------------------------------
+@dataclass
+class FrequencyResult:
+    column: str
+    original_rows: int = 0
+    anonymized_rows: int = 0
+    distinct_original: int = 0
+    distinct_anonymized: int = 0
+    mapped_rows: int = 0          # original rows whose value has a mapping
+    passthrough_rows: int = 0     # original rows with no mapping (expected unchanged)
+    ambiguous_rows: int = 0       # original rows whose normalized key maps to >1 target
+    reconciled_rows: int = 0      # rows whose expected anon value count is backed by actual
+    missing_rows: int = 0         # expected anon values that are short in the anon table
+    extra_rows: int = 0           # anon values present beyond what was expected
+    leaked_rows: int = 0          # original (should-be-masked) values still present in anon
+    leaked_values: list = field(default_factory=list)
+    mismatch_samples: list = field(default_factory=list)
+
+    @property
+    def reconciliation_rate(self) -> float:
+        base = max(self.original_rows, self.anonymized_rows)
+        return 0.0 if base == 0 else round(100.0 * self.reconciled_rows / base, 2)
+
+
+def column_frequencies(cursor, schema, table, col) -> dict:
+    """Return {value: count} for one column via SQL GROUP BY (streamed)."""
+    c = safe_ident(col)
+    cursor.execute(f"SELECT {c} AS v, COUNT(*) AS cnt FROM {qualified(schema, table)} GROUP BY {c}")
+    freq = {}
+    while True:
+        batch = cursor.fetchmany(_FETCH_BATCH)
+        if not batch:
+            break
+        for value, cnt in batch:
+            freq[value] = cnt
+    return freq
+
+
+def frequency_check_column(cursor, orig_schema, orig_table, anon_schema, anon_table,
+                           check_col, mapping, normalize=True, max_samples=50) -> FrequencyResult:
+    """
+    Validate one column by reconciling value frequencies between the original
+    and anonymized tables through the (global, deterministic) mapping.
+    """
+    freq_orig = column_frequencies(cursor, orig_schema, orig_table, check_col)
+    freq_anon = column_frequencies(cursor, anon_schema, anon_table, check_col)
+
+    res = FrequencyResult(column=check_col)
+    res.original_rows = sum(freq_orig.values())
+    res.anonymized_rows = sum(freq_anon.values())
+    res.distinct_original = len(freq_orig)
+    res.distinct_anonymized = len(freq_anon)
+
+    # Build the expected anonymized-value distribution from originals + mapping.
+    expected = {}
+    for value, n in freq_orig.items():
+        key = normalize_key(value) if normalize else value
+        targets = mapping.get(key) if key is not None else None
+        if targets:
+            if len(targets) == 1:
+                t = next(iter(targets))
+                expected[t] = expected.get(t, 0) + n
+                res.mapped_rows += n
+                # leak: an original value that should have changed still present in anon
+                if value not in targets:
+                    leaked = freq_anon.get(value, 0)
+                    if leaked > 0:
+                        res.leaked_rows += leaked
+                        if len(res.leaked_values) < max_samples:
+                            res.leaked_values.append({
+                                "original_value": value,
+                                "leaked_rows": leaked,
+                                "expected_value": t,
+                            })
+            else:
+                res.ambiguous_rows += n
+        else:
+            # no mapping -> expect the value to pass through unchanged
+            expected[value] = expected.get(value, 0) + n
+            res.passthrough_rows += n
+
+    # Reconcile expected vs actual anonymized distribution.
+    for t in set(expected) | set(freq_anon):
+        e = expected.get(t, 0)
+        a = freq_anon.get(t, 0)
+        res.reconciled_rows += min(e, a)
+        if e > a:
+            res.missing_rows += e - a
+            if len(res.mismatch_samples) < max_samples:
+                res.mismatch_samples.append({
+                    "value": t, "expected_count": e, "actual_count": a, "type": "missing",
+                })
+        elif a > e:
+            res.extra_rows += a - e
+            if len(res.mismatch_samples) < max_samples:
+                res.mismatch_samples.append({
+                    "value": t, "expected_count": e, "actual_count": a, "type": "extra",
+                })
+    return res
+
+
+def frequency_defects(cursor, orig_schema, orig_table, anon_schema, anon_table,
+                      check_col, mapping, normalize=True):
+    """
+    Return EVERY value-level defect for a column (no cap), for a fixing team:
+      - leak    : an original value that should have changed is still present in anon
+      - missing : a value expected in the anon table appears fewer times than expected
+      - extra   : a value appears in the anon table more times than expected
+      - ambiguous: original value whose normalized key maps to >1 target (can't verify)
+
+    Each defect is a flat dict ready for CSV output.
+    """
+    freq_orig = column_frequencies(cursor, orig_schema, orig_table, check_col)
+    freq_anon = column_frequencies(cursor, anon_schema, anon_table, check_col)
+
+    expected = {}
+    defects = []
+
+    for value, n in freq_orig.items():
+        key = normalize_key(value) if normalize else value
+        targets = mapping.get(key) if key is not None else None
+        if targets:
+            if len(targets) == 1:
+                t = next(iter(targets))
+                expected[t] = expected.get(t, 0) + n
+                if value not in targets and freq_anon.get(value, 0) > 0:
+                    anon_cnt = freq_anon.get(value, 0)
+                    orig_cnt = n
+                    # true leak: value present in anon at ~its original frequency
+                    # (those rows were never masked). If anon >> orig, it's likely a
+                    # reused fake name, not a leak.
+                    likely_true_leak = anon_cnt <= orig_cnt * 1.2
+                    defects.append({
+                        "column": check_col,
+                        "defect_type": "leak",
+                        "value": value,
+                        "original_value": value,
+                        "expected_value": t,
+                        "original_count": orig_cnt,
+                        "expected_count": 0,
+                        "actual_count": anon_cnt,
+                        "delta": anon_cnt,
+                        "likely_true_leak": likely_true_leak,
+                    })
+            else:
+                defects.append({
+                    "column": check_col,
+                    "defect_type": "ambiguous",
+                    "value": value,
+                    "original_value": value,
+                    "expected_value": "; ".join(sorted(str(x) for x in targets)),
+                    "expected_count": n,
+                    "actual_count": "",
+                    "delta": "",
+                })
+        else:
+            expected[value] = expected.get(value, 0) + n
+
+    for t in set(expected) | set(freq_anon):
+        e = expected.get(t, 0)
+        a = freq_anon.get(t, 0)
+        if a < e:
+            defects.append({
+                "column": check_col, "defect_type": "missing", "value": t,
+                "original_value": "", "expected_value": t,
+                "expected_count": e, "actual_count": a, "delta": a - e,
+            })
+        elif a > e:
+            defects.append({
+                "column": check_col, "defect_type": "extra", "value": t,
+                "original_value": "", "expected_value": "",
+                "expected_count": e, "actual_count": a, "delta": a - e,
+            })
+    return defects
+
+
+def find_leaked_values(cursor, orig_schema, orig_table, anon_schema, anon_table,
+                       check_col, mapping, normalize=True) -> dict:
+    """
+    Find original values that should have been masked (they have a mapping to a
+    DIFFERENT value) but still appear in the anonymized table's column.
+    Returns {leaked_value: {"leaked_rows": n, "expected_value": "..."}}.
+    """
+    freq_orig = column_frequencies(cursor, orig_schema, orig_table, check_col)
+    freq_anon = column_frequencies(cursor, anon_schema, anon_table, check_col)
+
+    leaked = {}
+    for value, _n in freq_orig.items():
+        if value is None:
+            continue
+        key = normalize_key(value) if normalize else value
+        targets = mapping.get(key) if key is not None else None
+        if targets and value not in targets:            # should have changed
+            present = freq_anon.get(value, 0)
+            if present > 0:                              # but still present in anon
+                leaked[value] = {
+                    "leaked_rows": present,
+                    "expected_value": "; ".join(sorted(str(t) for t in targets)),
+                }
+    return leaked
+
+
+def fetch_full_rows_by_values(cursor, schema, table, match_col, values, batch_size=1000):
+    """
+    Yield complete rows (all columns) from `table` where `match_col` is one of
+    `values`. Uses parameterized IN batches (safe for unicode/quotes). Yields
+    (column_names, row_tuple) — column_names on every row for a simple consumer.
+    """
+    values = [v for v in values if v is not None]
+    if not values:
+        return
+    tbl = qualified(schema, table)
+    col = safe_ident(match_col)
+    for i in range(0, len(values), batch_size):
+        chunk = values[i:i + batch_size]
+        placeholders = ", ".join("?" for _ in chunk)
+        cursor.execute(f"SELECT * FROM {tbl} WHERE {col} IN ({placeholders})", *chunk)
+        columns = [d[0] for d in cursor.description]
+        while True:
+            rows = cursor.fetchmany(batch_size)
+            if not rows:
+                break
+            for row in rows:
+                yield columns, tuple(row)
 
 
 # --------------------------------------------------------------------------

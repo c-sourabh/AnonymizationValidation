@@ -34,11 +34,14 @@ from pydantic import BaseModel, Field
 from validate_anonymization import (
     split_schema_table,
     qualified,
+    safe_ident,
     get_connection,
     validate_column,
     classify_column,
     fetch_rows,
-    load_normalized_mapping,
+    frequency_check_column,
+    frequency_defects,
+    load_mapping,
     MATRIX_CATEGORIES,
 )
 
@@ -279,17 +282,13 @@ def _build_matrix_reports(req: MatrixRequest) -> List[MatrixColumnReport]:
     cursor = conn.cursor()
     reports: List[MatrixColumnReport] = []
     try:
-        normalized_mapping = (
-            load_normalized_mapping(cursor, mapping_table_full)
-            if req.normalize_keys else None
-        )
+        mapping = load_mapping(cursor, mapping_table_full, normalize=req.normalize_keys)
         for col in columns:
             try:
                 m = classify_column(
                     cursor, orig_schema, orig_table, anon_schema, anon_table,
-                    req.key_column, col, mapping_table_full,
+                    req.key_column, col, mapping, normalize=req.normalize_keys,
                     max_sample_rows_kept=req.max_sample_rows_kept,
-                    normalized_mapping=normalized_mapping,
                 )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
@@ -536,17 +535,13 @@ def _run_fetch_rows(req: "RowsRequest") -> dict:
     cursor = conn.cursor()
     try:
         try:
-            normalized_mapping = (
-                load_normalized_mapping(cursor, mapping_table_full)
-                if req.normalize_keys else None
-            )
+            mapping = load_mapping(cursor, mapping_table_full, normalize=req.normalize_keys)
             result = fetch_rows(
                 cursor, orig_schema, orig_table, anon_schema, anon_table,
-                req.key_column, req.column.strip(), mapping_table_full,
+                req.key_column, req.column.strip(), mapping, normalize=req.normalize_keys,
                 categories=categories,
                 only_empty_anonymized=req.only_empty_anonymized,
                 max_rows=req.max_rows,
-                normalized_mapping=normalized_mapping,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -600,6 +595,304 @@ def rows_csv(req: RowsRequest):
         writer.writerow(["(no matching rows)", "", "", "", "", ""])
 
     filename = _csv_filename(f"rows_{req.column}", req.original_table)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ==========================================================================
+#  Key uniqueness checker
+#  Test candidate columns (single or composite) to find a valid row key.
+# ==========================================================================
+class KeyCheckRequest(BaseModel):
+    table: str = Field(..., examples=["obi.ts_mstr"], description="Table to test")
+    candidates: List[List[str]] = Field(
+        ...,
+        examples=[[["SourceId"], ["EmployeeID", "TsDate", "ProjectId", "CategoryId",
+                    "TimesheetNumber", "LineNumber", "TsType"]]],
+        description="Each candidate is a list of columns forming a (possibly composite) key to test.",
+    )
+
+
+class KeyCandidateResult(BaseModel):
+    columns: List[str]
+    distinct_rows: int
+    null_rows: int
+    is_unique: bool = Field(..., description="True if distinct == total and no nulls (usable as a join key)")
+
+
+class KeyCheckResponse(BaseModel):
+    table: str
+    total_rows: int
+    candidates: List[KeyCandidateResult]
+
+
+@app.post("/key-check", tags=["meta"],
+          summary="Test candidate columns (single or composite) for uniqueness")
+def key_check(req: KeyCheckRequest):
+    """
+    For each candidate key (a list of one or more columns), report the distinct
+    combination count and how many rows have a null in any key column. A key is
+    usable for row-matching when is_unique is true (distinct == total, no nulls).
+    """
+    if not req.candidates:
+        raise HTTPException(status_code=400, detail="No candidates provided.")
+    try:
+        schema, table = split_schema_table(req.table)
+        tbl = qualified(schema, table)
+        safe_candidates = [[safe_ident(c) for c in cols] for cols in req.candidates]
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    try:
+        conn = get_connection(DB_SERVER, DB_DATABASE, DB_USER, DB_PASSWORD, DB_DRIVER)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"DB connection failed: {e}")
+
+    cur = conn.cursor()
+    results: List[KeyCandidateResult] = []
+    try:
+        cur.execute(f"SELECT COUNT(*) FROM {tbl}")
+        total = cur.fetchone()[0]
+
+        for original_cols, safe_cols in zip(req.candidates, safe_candidates):
+            collist = ", ".join(safe_cols)
+            cur.execute(f"SELECT COUNT(*) FROM (SELECT DISTINCT {collist} FROM {tbl}) d")
+            distinct = cur.fetchone()[0]
+            null_cond = " OR ".join(f"{c} IS NULL" for c in safe_cols)
+            cur.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {null_cond}")
+            nulls = cur.fetchone()[0]
+            results.append(KeyCandidateResult(
+                columns=original_cols,
+                distinct_rows=distinct,
+                null_rows=nulls,
+                is_unique=(distinct == total and nulls == 0),
+            ))
+    finally:
+        cur.close()
+        conn.close()
+
+    return KeyCheckResponse(table=req.table, total_rows=total, candidates=results)
+
+
+# ==========================================================================
+#  Key-free frequency validation
+#  For tables without a unique key: reconcile value frequencies through the
+#  global deterministic mapping instead of matching rows.
+# ==========================================================================
+class FrequencyRequest(BaseModel):
+    original_table: str = Field(..., examples=["obi.ts_mstr"])
+    anonymized_table: str = Field(..., examples=["obi.ts_mstr_anonymized"])
+    columns: List[str] = Field(..., examples=[["EmployeeName", "ApproverEmployeeName"]],
+                               description="Columns to validate by frequency reconciliation")
+    mapping_table: str = Field("obi.mapping_xref")
+    normalize_keys: bool = Field(True, description="Match on normalized values (recommended).")
+    max_samples: int = Field(50, ge=0, description="Max leak/mismatch examples kept per column")
+
+
+class FrequencyColumnReport(BaseModel):
+    column: str
+    original_rows: int
+    anonymized_rows: int
+    distinct_original: int
+    distinct_anonymized: int
+    mapped_rows: int
+    passthrough_rows: int
+    ambiguous_rows: int
+    reconciled_rows: int
+    missing_rows: int = Field(..., description="Expected anonymized values short in the anon table")
+    extra_rows: int = Field(..., description="Anonymized values present beyond expectation")
+    leaked_rows: int = Field(..., description="Original should-be-masked values still present in anon")
+    reconciliation_rate: float = Field(..., description="% of rows whose value counts reconcile")
+    leaked_values: List[dict]
+    mismatch_samples: List[dict]
+
+
+class FrequencyResponse(BaseModel):
+    original_table: str
+    anonymized_table: str
+    overall_rows: int
+    overall_reconciled: int
+    overall_leaked: int
+    overall_reconciliation_rate: float
+    columns: List[FrequencyColumnReport]
+
+
+def _run_frequency(req: "FrequencyRequest") -> List[FrequencyColumnReport]:
+    columns = [c.strip() for c in req.columns if c and c.strip()]
+    if not columns:
+        raise HTTPException(status_code=400, detail="No columns provided.")
+    try:
+        orig_schema, orig_table = split_schema_table(req.original_table)
+        anon_schema, anon_table = split_schema_table(req.anonymized_table)
+        mapping_schema, mapping_table_name = split_schema_table(req.mapping_table)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    mapping_table_full = qualified(mapping_schema, mapping_table_name)
+
+    try:
+        conn = get_connection(DB_SERVER, DB_DATABASE, DB_USER, DB_PASSWORD, DB_DRIVER)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"DB connection failed: {e}")
+
+    cur = conn.cursor()
+    reports: List[FrequencyColumnReport] = []
+    try:
+        mapping = load_mapping(cur, mapping_table_full, normalize=req.normalize_keys)
+        for col in columns:
+            try:
+                r = frequency_check_column(
+                    cur, orig_schema, orig_table, anon_schema, anon_table,
+                    col, mapping, normalize=req.normalize_keys, max_samples=req.max_samples,
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            reports.append(FrequencyColumnReport(
+                column=r.column,
+                original_rows=r.original_rows,
+                anonymized_rows=r.anonymized_rows,
+                distinct_original=r.distinct_original,
+                distinct_anonymized=r.distinct_anonymized,
+                mapped_rows=r.mapped_rows,
+                passthrough_rows=r.passthrough_rows,
+                ambiguous_rows=r.ambiguous_rows,
+                reconciled_rows=r.reconciled_rows,
+                missing_rows=r.missing_rows,
+                extra_rows=r.extra_rows,
+                leaked_rows=r.leaked_rows,
+                reconciliation_rate=r.reconciliation_rate,
+                leaked_values=r.leaked_values,
+                mismatch_samples=r.mismatch_samples,
+            ))
+    finally:
+        cur.close()
+        conn.close()
+    return reports
+
+
+@app.post("/frequency-check", response_model=FrequencyResponse, tags=["validation"],
+          summary="Key-free validation by value-frequency reconciliation (for tables with no unique key)")
+def frequency_check(req: FrequencyRequest):
+    """
+    Validate columns without needing a row key. Reconciles the frequency of each
+    value between the original and anonymized tables through the global mapping:
+    if a value occurs N times in the original, its mapped value must occur N
+    times in the anonymized table (and the original must not remain -> leak).
+    """
+    reports = _run_frequency(req)
+    overall_rows = sum(c.anonymized_rows for c in reports)
+    overall_reconciled = sum(c.reconciled_rows for c in reports)
+    overall_leaked = sum(c.leaked_rows for c in reports)
+    rate = 0.0 if overall_rows == 0 else round(100.0 * overall_reconciled / overall_rows, 2)
+    return FrequencyResponse(
+        original_table=req.original_table,
+        anonymized_table=req.anonymized_table,
+        overall_rows=overall_rows,
+        overall_reconciled=overall_reconciled,
+        overall_leaked=overall_leaked,
+        overall_reconciliation_rate=rate,
+        columns=reports,
+    )
+
+
+@app.post("/frequency-check.csv", tags=["validation"],
+          summary="Frequency reconciliation as a downloadable CSV scorecard")
+def frequency_check_csv(req: FrequencyRequest):
+    """Same as /frequency-check, returned as a downloadable CSV (per-column scorecard)."""
+    reports = _run_frequency(req)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Anonymization Frequency Reconciliation"])
+    writer.writerow(["Original table", req.original_table])
+    writer.writerow(["Anonymized table", req.anonymized_table])
+    writer.writerow(["Mapping table", req.mapping_table])
+    writer.writerow(["Normalized", req.normalize_keys])
+    writer.writerow(["Generated at", datetime.now().isoformat(timespec="seconds")])
+    writer.writerow([])
+    writer.writerow([
+        "column", "original_rows", "anonymized_rows", "distinct_original", "distinct_anonymized",
+        "mapped_rows", "passthrough_rows", "ambiguous_rows", "reconciled_rows",
+        "missing_rows", "extra_rows", "leaked_rows", "reconciliation_rate_%",
+    ])
+    for c in reports:
+        writer.writerow([
+            c.column, c.original_rows, c.anonymized_rows, c.distinct_original, c.distinct_anonymized,
+            c.mapped_rows, c.passthrough_rows, c.ambiguous_rows, c.reconciled_rows,
+            c.missing_rows, c.extra_rows, c.leaked_rows, c.reconciliation_rate,
+        ])
+
+    filename = _csv_filename("anonymization_frequency", req.original_table)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/frequency-defects.csv", tags=["validation"],
+          summary="Full value-level defect list from frequency reconciliation (for the fixing team)")
+def frequency_defects_csv(req: FrequencyRequest):
+    """
+    Detailed defect file: every value-level discrepancy per column, no cap.
+    defect_type is one of:
+      - leak     : an original value that should have been masked is still present
+      - missing  : a value expected in the anon table appears fewer times than expected
+      - extra    : a value appears more times than expected
+      - ambiguous: original value whose normalized key maps to >1 target (unverifiable)
+    Rows are ordered leaks first (highest priority), then by column.
+    """
+    columns = [c.strip() for c in req.columns if c and c.strip()]
+    if not columns:
+        raise HTTPException(status_code=400, detail="No columns provided.")
+    try:
+        orig_schema, orig_table = split_schema_table(req.original_table)
+        anon_schema, anon_table = split_schema_table(req.anonymized_table)
+        mapping_schema, mapping_table_name = split_schema_table(req.mapping_table)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    mapping_table_full = qualified(mapping_schema, mapping_table_name)
+
+    try:
+        conn = get_connection(DB_SERVER, DB_DATABASE, DB_USER, DB_PASSWORD, DB_DRIVER)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"DB connection failed: {e}")
+
+    cur = conn.cursor()
+    all_defects = []
+    try:
+        mapping = load_mapping(cur, mapping_table_full, normalize=req.normalize_keys)
+        for col in columns:
+            try:
+                all_defects.extend(frequency_defects(
+                    cur, orig_schema, orig_table, anon_schema, anon_table,
+                    col, mapping, normalize=req.normalize_keys,
+                ))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+    # leaks first (highest priority), then missing, extra, ambiguous
+    priority = {"leak": 0, "missing": 1, "extra": 2, "ambiguous": 3}
+    all_defects.sort(key=lambda d: (priority.get(d["defect_type"], 9), d["column"]))
+
+    buf = io.StringIO()
+    fieldnames = ["column", "defect_type", "value", "original_value", "expected_value",
+                  "original_count", "expected_count", "actual_count", "delta", "likely_true_leak"]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for d in all_defects:
+        writer.writerow(d)
+    if not all_defects:
+        writer.writerow({"column": "(no defects found)"})
+
+    filename = _csv_filename("anonymization_defects_detail", req.original_table)
     return Response(
         content=buf.getvalue(),
         media_type="text/csv",
