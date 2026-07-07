@@ -115,6 +115,51 @@ class ColumnResult:
         return 0.0 if self.total_rows == 0 else round(100.0 * self.passed / self.total_rows, 2)
 
 
+# --------------------------------------------------------------------------
+# Key helpers — support a single key column OR a composite key (list of columns).
+# `key_col` may be a str ("EmployeeId") or a list (["EXECUTIONID",
+# "TEAMMEMBERRECID", "PARTITION"]). All joins are ANDed across every part.
+# --------------------------------------------------------------------------
+def as_key_list(key_col) -> List[str]:
+    """Normalize a key spec to a list of column names."""
+    if isinstance(key_col, str):
+        return [key_col]
+    return [c for c in key_col if c and str(c).strip()]
+
+
+def key_join_condition(key_col, o_alias="o", a_alias="a") -> str:
+    """Build the ON clause joining two aliases across all key parts."""
+    cols = as_key_list(key_col)
+    if not cols:
+        raise ValueError("key_col must have at least one column.")
+    return " AND ".join(
+        f"{o_alias}.{safe_ident(c)} = {a_alias}.{safe_ident(c)}" for c in cols
+    )
+
+
+def key_columns_sql(key_col, alias=None) -> str:
+    """
+    Comma-separated key columns for a SELECT DISTINCT / projection.
+    Pass an alias ('o'/'a') to qualify each column, or omit for bare names.
+    """
+    prefix = f"{alias}." if alias else ""
+    return ", ".join(f"{prefix}{safe_ident(c)}" for c in as_key_list(key_col))
+
+
+def key_value_expr(key_col, alias="o") -> str:
+    """
+    A single expression identifying a row. For a composite key the parts are
+    concatenated with '|' so the result still fits one `key_value` column.
+    """
+    cols = as_key_list(key_col)
+    if len(cols) == 1:
+        return f"{alias}.{safe_ident(cols[0])}"
+    parts = " + '|' + ".join(
+        f"CAST({alias}.{safe_ident(c)} AS nvarchar(4000))" for c in cols
+    )
+    return parts
+
+
 def build_check_query(orig_schema, orig_table, anon_schema, anon_table,
                        key_col, check_col, mapping_table_full):
     """
@@ -123,15 +168,18 @@ def build_check_query(orig_schema, orig_table, anon_schema, anon_table,
       FAIL_NO_MAPPING  - original has a non-null value with no row in mapping_xref
       FAIL_MISMATCH    - anonymized value doesn't equal mapping's anonymizedvalue,
                           or null-ness differs between original/anonymized
+
+    `key_col` may be a single column name or a list of columns (composite key).
     """
     o = qualified(orig_schema, orig_table)
     a = qualified(anon_schema, anon_table)
-    k = safe_ident(key_col)
     c = safe_ident(check_col)
+    on = key_join_condition(key_col)
+    key_value = key_value_expr(key_col, "o")
 
     query = f"""
         SELECT
-            o.{k}             AS key_value,
+            {key_value}       AS key_value,
             o.{c}             AS original_value,
             a.{c}             AS anonymized_value,
             m.anonymizedvalue AS expected_value,
@@ -144,43 +192,59 @@ def build_check_query(orig_schema, orig_table, anon_schema, anon_table,
                 ELSE 'FAIL_MISMATCH'
             END AS status
         FROM {o} o
-        INNER JOIN {a} a ON o.{k} = a.{k}
+        INNER JOIN {a} a ON {on}
         LEFT JOIN {mapping_table_full} m ON o.{c} = m.originalvalue
     """
     return query
 
 
 def build_group_query(orig_schema, orig_table, anon_schema, anon_table,
-                      key_col, check_col):
+                      key_col, check_col, distinct_by_key=False):
     """
     Aggregate to distinct (original_value, anonymized_value) pairs with a count.
     This transfers only the distinct combinations (thousands) instead of every
     matched row (millions), so it scales to very large tables. The mapping
     lookup is resolved in Python from a preloaded dict, not joined here.
+
+    If distinct_by_key is True, each table is first collapsed to distinct
+    (key, column) pairs, so a non-unique key (e.g. EmployeeID in a timesheet
+    table) becomes one row per key. Use only when the column is constant per key.
+
+    `key_col` may be a single column name or a list of columns (composite key).
     """
     o = qualified(orig_schema, orig_table)
     a = qualified(anon_schema, anon_table)
-    k = safe_ident(key_col)
     c = safe_ident(check_col)
+    on = key_join_condition(key_col)
+    o_keys = key_columns_sql(key_col, "")  # bare column list for DISTINCT
+    o_src = f"(SELECT DISTINCT {o_keys}, {c} FROM {o})" if distinct_by_key else o  # bare keys
+    a_src = f"(SELECT DISTINCT {o_keys}, {c} FROM {a})" if distinct_by_key else a
     return f"""
         SELECT o.{c} AS original_value, a.{c} AS anonymized_value, COUNT(*) AS cnt
-        FROM {o} o
-        INNER JOIN {a} a ON o.{k} = a.{k}
+        FROM {o_src} o
+        INNER JOIN {a_src} a ON {on}
         GROUP BY o.{c}, a.{c}
     """
 
 
 def build_row_query(orig_schema, orig_table, anon_schema, anon_table,
-                    key_col, check_col):
-    """Per-row keys/values for one column (no mapping join — resolved in Python)."""
+                    key_col, check_col, distinct_by_key=False):
+    """Per-row keys/values for one column (no mapping join — resolved in Python).
+
+    `key_col` may be a single column name or a list of columns (composite key).
+    """
     o = qualified(orig_schema, orig_table)
     a = qualified(anon_schema, anon_table)
-    k = safe_ident(key_col)
     c = safe_ident(check_col)
+    on = key_join_condition(key_col)
+    o_keys = key_columns_sql(key_col)  # bare column list for DISTINCT
+    key_value = key_value_expr(key_col, "o")
+    o_src = f"(SELECT DISTINCT {o_keys}, {c} FROM {o})" if distinct_by_key else o
+    a_src = f"(SELECT DISTINCT {o_keys}, {c} FROM {a})" if distinct_by_key else a
     return f"""
-        SELECT o.{k} AS key_value, o.{c} AS original_value, a.{c} AS anonymized_value
-        FROM {o} o
-        INNER JOIN {a} a ON o.{k} = a.{k}
+        SELECT {key_value} AS key_value, o.{c} AS original_value, a.{c} AS anonymized_value
+        FROM {o_src} o
+        INNER JOIN {a_src} a ON {on}
     """
 
 
@@ -379,18 +443,20 @@ def _lookup_expected(original_value, mapping, normalize):
 
 def fetch_rows(cursor, orig_schema, orig_table, anon_schema, anon_table,
                key_col, check_col, mapping, normalize=False,
-               categories=None, only_empty_anonymized=False, max_rows=1000) -> dict:
+               categories=None, only_empty_anonymized=False, max_rows=1000,
+               distinct_by_key=False) -> dict:
     """
     List individual rows for a column, optionally filtered by matrix category
     and/or restricted to rows whose anonymized value is empty (null/blank).
     Streams results in batches (scales to very large tables). `mapping` is a
     preloaded dict; `normalize=True` matches on normalized keys.
+    `distinct_by_key=True` collapses each table to one row per key first.
 
     Returns {"matched": <total joined rows scanned>, "returned": <n kept>,
              "truncated": bool, "rows": [...]}.
     """
     query = build_row_query(orig_schema, orig_table, anon_schema, anon_table,
-                            key_col, check_col)
+                            key_col, check_col, distinct_by_key=distinct_by_key)
     cursor.execute(query)
 
     wanted = set(categories) if categories else None
@@ -429,15 +495,16 @@ def fetch_rows(cursor, orig_schema, orig_table, anon_schema, anon_table,
 
 def classify_column(cursor, orig_schema, orig_table, anon_schema, anon_table,
                     key_col, check_col, mapping, normalize=False,
-                    max_sample_rows_kept=50) -> MatrixResult:
+                    max_sample_rows_kept=50, distinct_by_key=False) -> MatrixResult:
     """
     Run one column through the 6-way correctness matrix using SQL-side
     aggregation (distinct value pairs + counts), so it scales to millions of
     rows. `mapping` is a preloaded dict; `normalize=True` matches on normalized
-    keys.
+    keys. `distinct_by_key=True` collapses each table to one row per key first
+    (use when the key is non-unique but the column is constant per key).
     """
     query = build_group_query(orig_schema, orig_table, anon_schema, anon_table,
-                              key_col, check_col)
+                              key_col, check_col, distinct_by_key=distinct_by_key)
     cursor.execute(query)
 
     result = MatrixResult(column=check_col)

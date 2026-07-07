@@ -24,7 +24,7 @@ import io
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
@@ -81,8 +81,10 @@ class ValidateRequest(BaseModel):
                                 description="Original (source) table, e.g. obi.emp_mstr")
     anonymized_table: str = Field(..., examples=["obi.emp_mstr_anonymized"],
                                   description="Anonymized table, e.g. obi.emp_mstr_anonymized")
-    key_column: str = Field(..., examples=["emp_id"],
-                            description="Row-matching key present in both tables")
+    key_column: Union[str, List[str]] = Field(
+        ..., examples=["emp_id", ["EXECUTIONID", "TEAMMEMBERRECID", "PARTITION"]],
+        description="Row-matching key present in both tables. A single column "
+                    "name, or a list of columns for a composite key.")
     columns: List[str] = Field(..., examples=[["emp_name", "emp_email", "emp_ssn"]],
                                description="Columns to validate")
     mapping_table: str = Field("obi.mapping_xref",
@@ -205,8 +207,10 @@ def validate(req: ValidateRequest):
 class MatrixRequest(BaseModel):
     original_table: str = Field(..., examples=["obi.emp_mstr"])
     anonymized_table: str = Field(..., examples=["obi.emp_mstr_anonymized"])
-    key_column: str = Field(..., examples=["EmployeeId"],
-                            description="Row-matching key present and identical in both tables")
+    key_column: Union[str, List[str]] = Field(
+        ..., examples=["EmployeeId", ["EXECUTIONID", "TEAMMEMBERRECID", "PARTITION"]],
+        description="Row-matching key present and identical in both tables. A single "
+                    "column name, or a list of columns for a composite key.")
     columns: List[str] = Field(..., examples=[["Email", "NameEN", "LegalEntity", "Department"]],
                                description="Columns to classify")
     mapping_table: str = Field("obi.mapping_xref")
@@ -217,6 +221,14 @@ class MatrixRequest(BaseModel):
         description=("If true, match on normalized values (strip bracketed parts like "
                      "'（尹娜）', diacritics, and special characters) so rows the pipeline "
                      "anonymized after stripping specials become verifiable."),
+    )
+    distinct_by_key: bool = Field(
+        False,
+        description=("If true, collapse each table to distinct (key_column, column) "
+                     "rows before matching. Use when key_column is NOT unique per row "
+                     "but the column is constant per key (e.g. EmployeeID + EmployeeName "
+                     "in a timesheet table). Gives an exact per-key result and avoids "
+                     "join fan-out."),
     )
 
 
@@ -289,6 +301,7 @@ def _build_matrix_reports(req: MatrixRequest) -> List[MatrixColumnReport]:
                     cursor, orig_schema, orig_table, anon_schema, anon_table,
                     req.key_column, col, mapping, normalize=req.normalize_keys,
                     max_sample_rows_kept=req.max_sample_rows_kept,
+                    distinct_by_key=req.distinct_by_key,
                 )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
@@ -473,7 +486,9 @@ def matrix_defects_csv(req: MatrixRequest):
 class RowsRequest(BaseModel):
     original_table: str = Field(..., examples=["obi.emp_mstr"])
     anonymized_table: str = Field(..., examples=["obi.emp_mstr_anonymized"])
-    key_column: str = Field(..., examples=["EmployeeId"])
+    key_column: Union[str, List[str]] = Field(
+        ..., examples=["EmployeeId", ["EXECUTIONID", "TEAMMEMBERRECID", "PARTITION"]],
+        description="Single column name, or a list of columns for a composite key.")
     column: str = Field(..., examples=["NameEN"], description="Single column to list rows for")
     categories: Optional[List[str]] = Field(
         None,
